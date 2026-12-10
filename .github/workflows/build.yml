@@ -8,6 +8,230 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: unzip -o ac-auto-off.zip -x ".github/*"
+      - name: Update IrOffService with all Xiaomi AC protocols
+        run: |
+          cat << 'EOF' > app/src/main/java/com/example/acautooff/IrOffService.kt
+          package com.example.acautooff
+
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.hardware.ConsumerIrManager
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+          import android.util.Log
+          import androidx.core.app.NotificationCompat
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.cancelChildren
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.isActive
+          import kotlinx.coroutines.launch
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class IrOffService : Service() {
+
+              private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+              private var wakeLock: PowerManager.WakeLock? = null
+              private lateinit var irManager: ConsumerIrManager
+
+              companion object {
+                  const val CHANNEL_ID = "ac_ir_channel"
+                  const val NOTIF_ID = 1001
+                  const val INTERVAL_MS = 5 * 60 * 1000L
+                  const val ACTION_SEND_NOW = "com.example.acautooff.SEND_NOW"
+                  const val ACTION_STATUS_UPDATED = "com.example.acautooff.STATUS_UPDATED"
+
+                  var sentCount = 0
+                  var lastSentTime = "尚未发射"
+              }
+
+              override fun onCreate() {
+                  super.onCreate()
+                  irManager = getSystemService(Context.CONSUMER_IR_SERVICE) as ConsumerIrManager
+                  createNotificationChannel()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle("定时关空调运行中")
+                      .setContentText("每 5 分钟自动发射一次纯关机红外信号")
+                      .setSmallIcon(android.R.drawable.ic_lock_power_off)
+                      .setOngoing(true)
+                      .build()
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                      startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(NOTIF_ID, notification)
+                  }
+
+                  if (wakeLock == null) {
+                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AcAutoOff::IrWakeLock").apply {
+                          acquire()
+                      }
+                  }
+
+                  if (intent?.action == ACTION_SEND_NOW) {
+                      serviceScope.launch { sendIrOff() }
+                  } else {
+                      startLoop()
+                  }
+                  return START_STICKY
+              }
+
+              private fun startLoop() {
+                  serviceScope.coroutineContext.cancelChildren()
+                  serviceScope.launch {
+                      while (isActive) {
+                          sendIrOff()
+                          delay(INTERVAL_MS)
+                      }
+                  }
+              }
+
+              private fun getBestFrequency(): Int {
+                  val ranges = irManager.carrierFrequencies ?: return 38000
+                  for (r in ranges) {
+                      if (38000 in r.minFrequency..r.maxFrequency) return 38000
+                  }
+                  return ranges.firstOrNull()?.minFrequency ?: 38000
+              }
+
+              private suspend fun sendIrOff() {
+                  if (!irManager.hasIrEmitter()) return
+                  val freq = getBestFrequency()
+                  try {
+                      irManager.transmit(freq, buildMideaOffPattern(0x7B, 0x84))
+                      delay(1000)
+                      irManager.transmit(freq, buildMideaOffPattern(0xBF, 0x40))
+                      delay(1000)
+                      irManager.transmit(freq, buildGreeOffPattern())
+                      delay(1000)
+                      irManager.transmit(freq, buildChanghongOffPattern())
+                      delay(1000)
+                      irManager.transmit(freq, buildTclOffPattern())
+
+                      sentCount++
+                      lastSentTime = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                      sendBroadcast(Intent(ACTION_STATUS_UPDATED).setPackage(packageName))
+                  } catch (e: Exception) {
+                      Log.e("IrOffService", "红外发射失败", e)
+                  }
+              }
+
+              private fun buildMideaOffPattern(b2: Int, b3: Int): IntArray {
+                  val bytes = intArrayOf(0xB2, 0x4D, b2, b3, 0xE0, 0x1F)
+                  val list = mutableListOf<Int>()
+                  repeat(2) {
+                      list.add(4500)
+                      list.add(4500)
+                      for (b in bytes) {
+                          for (bit in 7 downTo 0) {
+                              list.add(560)
+                              list.add(if (((b shr bit) and 1) == 1) 1680 else 560)
+                          }
+                      }
+                      list.add(560)
+                      list.add(4400)
+                  }
+                  return list.toIntArray()
+              }
+
+              private fun buildGreeOffPattern(): IntArray {
+                  val part1 = intArrayOf(0x01, 0x09, 0x20, 0x50)
+                  val part2 = intArrayOf(0x00, 0x20, 0x00, 0x60)
+                  val list = mutableListOf<Int>()
+                  list.add(9000)
+                  list.add(4500)
+                  for (b in part1) {
+                      for (bit in 0..7) {
+                          list.add(620)
+                          list.add(if (((b shr bit) and 1) == 1) 1650 else 550)
+                      }
+                  }
+                  list.add(620); list.add(550)
+                  list.add(620); list.add(1650)
+                  list.add(620); list.add(550)
+                  list.add(620)
+                  list.add(20000)
+                  for (b in part2) {
+                      for (bit in 0..7) {
+                          list.add(620)
+                          list.add(if (((b shr bit) and 1) == 1) 1650 else 550)
+                      }
+                  }
+                  list.add(620)
+                  list.add(10000)
+                  return list.toIntArray()
+              }
+
+              private fun buildChanghongOffPattern(): IntArray {
+                  val bytes = intArrayOf(
+                      0x55, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00,
+                      0x00, 0x00, 0x00, 0x00, 0x00, 0x6D
+                  )
+                  val list = mutableListOf<Int>()
+                  list.add(9000)
+                  list.add(4500)
+                  for (b in bytes) {
+                      for (bit in 0..7) {
+                          list.add(560)
+                          list.add(if (((b shr bit) and 1) == 1) 1680 else 560)
+                      }
+                  }
+                  list.add(560)
+                  list.add(10000)
+                  return list.toIntArray()
+              }
+
+              private fun buildTclOffPattern(): IntArray {
+                  val bytes = intArrayOf(
+                      0x23, 0xCB, 0x26, 0x01, 0x00, 0x20, 0x03,
+                      0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3F
+                  )
+                  val list = mutableListOf<Int>()
+                  list.add(3100)
+                  list.add(1650)
+                  for (b in bytes) {
+                      for (bit in 0..7) {
+                          list.add(500)
+                          list.add(if (((b shr bit) and 1) == 1) 1150 else 380)
+                      }
+                  }
+                  list.add(500)
+                  list.add(10000)
+                  return list.toIntArray()
+              }
+
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val channel = NotificationChannel(
+                          CHANNEL_ID, "定时红外控制", NotificationManager.IMPORTANCE_LOW
+                      )
+                      getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+                  }
+              }
+
+              override fun onDestroy() {
+                  serviceScope.cancel()
+                  wakeLock?.let { if (it.isHeld) it.release() }
+                  wakeLock = null
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF
       - uses: actions/setup-java@v4
         with:
           java-version: '17'
