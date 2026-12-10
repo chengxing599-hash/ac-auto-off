@@ -1,4 +1,4 @@
-name: Build APK from Zip
+name: Build APK v4 Diagnostic
 on:
   push:
   workflow_dispatch:
@@ -8,7 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: unzip -o ac-auto-off.zip -x ".github/*"
-      - name: Update IrOffService with all Xiaomi AC protocols
+      - name: Write v4 diagnostic code
         run: |
           cat << 'EOF' > app/src/main/java/com/example/acautooff/IrOffService.kt
           package com.example.acautooff
@@ -23,213 +23,398 @@ jobs:
           import android.os.Build
           import android.os.IBinder
           import android.os.PowerManager
-          import android.util.Log
           import androidx.core.app.NotificationCompat
-          import kotlinx.coroutines.CoroutineScope
-          import kotlinx.coroutines.Dispatchers
-          import kotlinx.coroutines.SupervisorJob
-          import kotlinx.coroutines.cancel
-          import kotlinx.coroutines.cancelChildren
-          import kotlinx.coroutines.delay
-          import kotlinx.coroutines.isActive
-          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.*
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
 
           class IrOffService : Service() {
-
-              private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+              private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
               private var wakeLock: PowerManager.WakeLock? = null
-              private lateinit var irManager: ConsumerIrManager
+              private lateinit var ir: ConsumerIrManager
 
               companion object {
                   const val CHANNEL_ID = "ac_ir_channel"
                   const val NOTIF_ID = 1001
-                  const val INTERVAL_MS = 5 * 60 * 1000L
-                  const val ACTION_SEND_NOW = "com.example.acautooff.SEND_NOW"
-                  const val ACTION_STATUS_UPDATED = "com.example.acautooff.STATUS_UPDATED"
+                  const val ACTION_SWEEP = "com.example.acautooff.SWEEP"
+                  const val ACTION_SEND_ONCE = "com.example.acautooff.SEND_ONCE"
+                  const val ACTION_STATUS = "com.example.acautooff.STATUS"
 
                   var sentCount = 0
                   var lastSentTime = "尚未发射"
+                  var currentTestIndex = 0
+                  var statusHint = "等待操作"
+                  var hardwareDiag = "正在检测红外硬件..."
               }
 
               override fun onCreate() {
                   super.onCreate()
-                  irManager = getSystemService(Context.CONSUMER_IR_SERVICE) as ConsumerIrManager
-                  createNotificationChannel()
+                  ir = getSystemService(Context.CONSUMER_IR_SERVICE) as ConsumerIrManager
+                  checkHardware()
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      getSystemService(NotificationManager::class.java).createNotificationChannel(
+                          NotificationChannel(CHANNEL_ID, "定时红外控制", NotificationManager.IMPORTANCE_LOW)
+                      )
+                  }
+              }
+
+              private fun checkHardware() {
+                  try {
+                      val hasIr = ir.hasIrEmitter()
+                      if (!hasIr) {
+                          hardwareDiag = "异常：系统报告无红外发射器(hasIrEmitter=false)"
+                          return
+                      }
+                      val freqs = ir.carrierFrequencies?.joinToString { "${it.minFrequency}-${it.maxFrequency}Hz" } ?: "未知"
+                      hardwareDiag = "正常：已调用系统红外硬件（支持频段：$freqs）"
+                  } catch (e: Exception) {
+                      hardwareDiag = "权限/硬件异常：${e.javaClass.simpleName}: ${e.message}"
+                  }
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-                  val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-                      .setContentTitle("定时关空调运行中")
-                      .setContentText("每 5 分钟自动发射一次纯关机红外信号")
+                  val notif = NotificationCompat.Builder(this, CHANNEL_ID)
+                      .setContentTitle("定时关空调 v4 运行中")
+                      .setContentText("每 5 分钟自动发射纯关机红外信号")
                       .setSmallIcon(android.R.drawable.ic_lock_power_off)
                       .setOngoing(true)
                       .build()
 
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                      startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                      startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
                   } else {
-                      startForeground(NOTIF_ID, notification)
+                      startForeground(NOTIF_ID, notif)
                   }
 
                   if (wakeLock == null) {
                       val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AcAutoOff::IrWakeLock").apply {
-                          acquire()
-                      }
+                      wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AcAutoOff::IrLock").apply { acquire() }
                   }
 
-                  if (intent?.action == ACTION_SEND_NOW) {
-                      serviceScope.launch { sendIrOff() }
-                  } else {
-                      startLoop()
+                  when (intent?.action) {
+                      ACTION_SWEEP -> startSweep()
+                      ACTION_SEND_ONCE -> scope.launch { sendActiveProtocols() }
+                      else -> startFiveMinLoop()
                   }
                   return START_STICKY
               }
 
-              private fun startLoop() {
-                  serviceScope.coroutineContext.cancelChildren()
-                  serviceScope.launch {
+              private fun getLockedIndex(): Int =
+                  getSharedPreferences("ac_prefs", MODE_PRIVATE).getInt("locked_code", 0)
+
+              private fun startSweep() {
+                  scope.coroutineContext.cancelChildren()
+                  scope.launch {
+                      for (i in 1..10) {
+                          if (!isActive) break
+                          currentTestIndex = i
+                          statusHint = "正在发射第 $i / 10 号关机码（空调一关机立刻点锁定）"
+                          notifyUi()
+                          val ok = transmitByIndex(i)
+                          if (!ok) break
+                          delay(2500)
+                      }
+                      currentTestIndex = 0
+                      notifyUi()
+                      startFiveMinLoop()
+                  }
+              }
+
+              private fun startFiveMinLoop() {
+                  scope.coroutineContext.cancelChildren()
+                  scope.launch {
                       while (isActive) {
-                          sendIrOff()
-                          delay(INTERVAL_MS)
+                          sendActiveProtocols()
+                          delay(5 * 60 * 1000L)
                       }
                   }
               }
 
-              private fun getBestFrequency(): Int {
-                  val ranges = irManager.carrierFrequencies ?: return 38000
+              private suspend fun sendActiveProtocols() {
+                  if (!ir.hasIrEmitter()) {
+                      hardwareDiag = "异常：系统未开放红外接口"
+                      notifyUi()
+                      return
+                  }
+                  val locked = getLockedIndex()
+                  if (locked in 1..10) {
+                      if (transmitByIndex(locked)) {
+                          statusHint = "已锁定第 $locked 号码（每5分钟自动发射）"
+                      }
+                  } else {
+                      for (i in 1..10) {
+                          if (!transmitByIndex(i)) return
+                          delay(600)
+                      }
+                      statusHint = "未锁定单码（已轮发全部10种关机码）"
+                  }
+                  sentCount++
+                  lastSentTime = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+                  notifyUi()
+              }
+
+              private fun notifyUi() {
+                  sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName))
+              }
+
+              private fun getFreq(): Int {
+                  val ranges = ir.carrierFrequencies ?: return 38000
                   for (r in ranges) {
                       if (38000 in r.minFrequency..r.maxFrequency) return 38000
                   }
                   return ranges.firstOrNull()?.minFrequency ?: 38000
               }
 
-              private suspend fun sendIrOff() {
-                  if (!irManager.hasIrEmitter()) return
-                  val freq = getBestFrequency()
-                  try {
-                      irManager.transmit(freq, buildMideaOffPattern(0x7B, 0x84))
-                      delay(1000)
-                      irManager.transmit(freq, buildMideaOffPattern(0xBF, 0x40))
-                      delay(1000)
-                      irManager.transmit(freq, buildGreeOffPattern())
-                      delay(1000)
-                      irManager.transmit(freq, buildChanghongOffPattern())
-                      delay(1000)
-                      irManager.transmit(freq, buildTclOffPattern())
-
-                      sentCount++
-                      lastSentTime = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
-                      sendBroadcast(Intent(ACTION_STATUS_UPDATED).setPackage(packageName))
+              private fun transmitByIndex(idx: Int): Boolean {
+                  return try {
+                      val freq = getFreq()
+                      val pattern = when (idx) {
+                          1 -> midea(0x7B, 0x84, 4500, 560)
+                          2 -> midea(0xBF, 0x40, 4500, 560)
+                          3 -> mideaToggle()
+                          4 -> gree(0x20, 0x20, 0x60)
+                          5 -> gree(0x00, 0x00, 0x40)
+                          6 -> changhong()
+                          7 -> tcl()
+                          8 -> aux()
+                          9 -> haier()
+                          10 -> hisense()
+                          else -> return false
+                      }
+                      ir.transmit(freq, pattern)
+                      hardwareDiag = "发射成功：第 $idx 号信号已通过红外硬件发出（载波 ${freq}Hz）"
+                      true
                   } catch (e: Exception) {
-                      Log.e("IrOffService", "红外发射失败", e)
+                      hardwareDiag = "发射被系统拦截或报错：${e.javaClass.simpleName}: ${e.message}"
+                      statusHint = "发射失败，请查看上方诊断信息"
+                      notifyUi()
+                      false
                   }
               }
 
-              private fun buildMideaOffPattern(b2: Int, b3: Int): IntArray {
+              private fun midea(b2: Int, b3: Int, hdr: Int, unit: Int): IntArray {
                   val bytes = intArrayOf(0xB2, 0x4D, b2, b3, 0xE0, 0x1F)
                   val list = mutableListOf<Int>()
                   repeat(2) {
-                      list.add(4500)
-                      list.add(4500)
-                      for (b in bytes) {
-                          for (bit in 7 downTo 0) {
-                              list.add(560)
-                              list.add(if (((b shr bit) and 1) == 1) 1680 else 560)
-                          }
+                      list.add(hdr); list.add(hdr)
+                      for (b in bytes) for (bit in 7 downTo 0) {
+                          list.add(unit)
+                          list.add(if (((b shr bit) and 1) == 1) unit * 3 else unit)
                       }
-                      list.add(560)
-                      list.add(4400)
+                      list.add(unit); list.add(4400)
                   }
                   return list.toIntArray()
               }
 
-              private fun buildGreeOffPattern(): IntArray {
-                  val part1 = intArrayOf(0x01, 0x09, 0x20, 0x50)
-                  val part2 = intArrayOf(0x00, 0x20, 0x00, 0x60)
+              private fun mideaToggle(): IntArray {
+                  val bytes = intArrayOf(0xB2, 0x4D, 0xBF, 0x40, 0x00, 0xFF)
                   val list = mutableListOf<Int>()
-                  list.add(9000)
-                  list.add(4500)
-                  for (b in part1) {
-                      for (bit in 0..7) {
-                          list.add(620)
-                          list.add(if (((b shr bit) and 1) == 1) 1650 else 550)
-                      }
-                  }
-                  list.add(620); list.add(550)
-                  list.add(620); list.add(1650)
-                  list.add(620); list.add(550)
-                  list.add(620)
-                  list.add(20000)
-                  for (b in part2) {
-                      for (bit in 0..7) {
-                          list.add(620)
-                          list.add(if (((b shr bit) and 1) == 1) 1650 else 550)
-                      }
-                  }
-                  list.add(620)
-                  list.add(10000)
-                  return list.toIntArray()
-              }
-
-              private fun buildChanghongOffPattern(): IntArray {
-                  val bytes = intArrayOf(
-                      0x55, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00,
-                      0x00, 0x00, 0x00, 0x00, 0x00, 0x6D
-                  )
-                  val list = mutableListOf<Int>()
-                  list.add(9000)
-                  list.add(4500)
-                  for (b in bytes) {
-                      for (bit in 0..7) {
+                  repeat(2) {
+                      list.add(4500); list.add(4500)
+                      for (b in bytes) for (bit in 7 downTo 0) {
                           list.add(560)
                           list.add(if (((b shr bit) and 1) == 1) 1680 else 560)
                       }
+                      list.add(560); list.add(4400)
                   }
-                  list.add(560)
-                  list.add(10000)
                   return list.toIntArray()
               }
 
-              private fun buildTclOffPattern(): IntArray {
-                  val bytes = intArrayOf(
-                      0x23, 0xCB, 0x26, 0x01, 0x00, 0x20, 0x03,
-                      0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3F
-                  )
+              private fun gree(b2: Int, b5: Int, chk: Int): IntArray {
+                  val p1 = intArrayOf(0x01, 0x09, b2, 0x50)
+                  val p2 = intArrayOf(0x00, b5, 0x00, chk)
                   val list = mutableListOf<Int>()
-                  list.add(3100)
-                  list.add(1650)
-                  for (b in bytes) {
-                      for (bit in 0..7) {
-                          list.add(500)
-                          list.add(if (((b shr bit) and 1) == 1) 1150 else 380)
-                      }
+                  list.add(9000); list.add(4500)
+                  for (b in p1) for (bit in 0..7) {
+                      list.add(620); list.add(if (((b shr bit) and 1) == 1) 1650 else 550)
                   }
-                  list.add(500)
-                  list.add(10000)
+                  list.add(620); list.add(550); list.add(620); list.add(1650); list.add(620); list.add(550)
+                  list.add(620); list.add(20000)
+                  for (b in p2) for (bit in 0..7) {
+                      list.add(620); list.add(if (((b shr bit) and 1) == 1) 1650 else 550)
+                  }
+                  list.add(620); list.add(10000)
                   return list.toIntArray()
               }
 
-              private fun createNotificationChannel() {
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      val channel = NotificationChannel(
-                          CHANNEL_ID, "定时红外控制", NotificationManager.IMPORTANCE_LOW
-                      )
-                      getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+              private fun changhong(): IntArray {
+                  val bytes = intArrayOf(0x55, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5E)
+                  val list = mutableListOf<Int>()
+                  list.add(9000); list.add(4500)
+                  for (b in bytes) for (bit in 0..7) {
+                      list.add(560); list.add(if (((b shr bit) and 1) == 1) 1680 else 560)
                   }
+                  list.add(560); list.add(10000)
+                  return list.toIntArray()
+              }
+
+              private fun tcl(): IntArray {
+                  val bytes = intArrayOf(0x23, 0xCB, 0x26, 0x01, 0x00, 0x20, 0x03, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3F)
+                  val list = mutableListOf<Int>()
+                  list.add(3100); list.add(1650)
+                  for (b in bytes) for (bit in 0..7) {
+                      list.add(500); list.add(if (((b shr bit) and 1) == 1) 1150 else 380)
+                  }
+                  list.add(500); list.add(10000)
+                  return list.toIntArray()
+              }
+
+              private fun aux(): IntArray {
+                  val bytes = intArrayOf(0xC3, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4B)
+                  val list = mutableListOf<Int>()
+                  list.add(9000); list.add(4500)
+                  for (b in bytes) for (bit in 0..7) {
+                      list.add(560); list.add(if (((b shr bit) and 1) == 1) 1680 else 560)
+                  }
+                  list.add(560); list.add(10000)
+                  return list.toIntArray()
+              }
+
+              private fun haier(): IntArray {
+                  val bytes = intArrayOf(0xA6, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36)
+                  val list = mutableListOf<Int>()
+                  list.add(3000); list.add(3000); list.add(3000); list.add(4500)
+                  for (b in bytes) for (bit in 7 downTo 0) {
+                      list.add(560); list.add(if (((b shr bit) and 1) == 1) 1680 else 560)
+                  }
+                  list.add(560); list.add(10000)
+                  return list.toIntArray()
+              }
+
+              private fun hisense(): IntArray {
+                  val bytes = intArrayOf(0x83, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x89)
+                  val list = mutableListOf<Int>()
+                  list.add(9000); list.add(4500)
+                  for (b in bytes) for (bit in 0..7) {
+                      list.add(560); list.add(if (((b shr bit) and 1) == 1) 1680 else 560)
+                  }
+                  list.add(560); list.add(10000)
+                  return list.toIntArray()
               }
 
               override fun onDestroy() {
-                  serviceScope.cancel()
+                  scope.cancel()
                   wakeLock?.let { if (it.isHeld) it.release() }
-                  wakeLock = null
                   super.onDestroy()
               }
 
               override fun onBind(intent: Intent?): IBinder? = null
+          }
+          EOF
+          cat << 'EOF' > app/src/main/java/com/example/acautooff/MainActivity.kt
+          package com.example.acautooff
+
+          import android.Manifest
+          import android.content.*
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.*
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var tvStatus: TextView
+
+              private val receiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context?, intent: Intent?) { refreshUi() }
+              }
+
+              private val permReq = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+                  sendCmd(null)
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  tvStatus = TextView(this).apply {
+                      textSize = 16f
+                      setPadding(36, 48, 36, 36)
+                  }
+                  val btnSweep = Button(this).apply {
+                      text = "1. 逐个测试关机码（每2.5秒试1种）"
+                      setOnClickListener { sendCmd(IrOffService.ACTION_SWEEP) }
+                  }
+                  val btnLock = Button(this).apply {
+                      text = "2. 空调刚关机！锁定当前测试号码"
+                      setOnClickListener {
+                          val cur = IrOffService.currentTestIndex
+                          if (cur in 1..10) {
+                              getSharedPreferences("ac_prefs", MODE_PRIVATE).edit().putInt("locked_code", cur).apply()
+                              Toast.makeText(this@MainActivity, "已锁定第 $cur 号关机码！", Toast.LENGTH_LONG).show()
+                              sendCmd(null)
+                          } else {
+                              Toast.makeText(this@MainActivity, "请先点上方按钮开始测试，等空调关机瞬间点我", Toast.LENGTH_SHORT).show()
+                          }
+                      }
+                  }
+                  val btnOnce = Button(this).apply {
+                      text = "立即发射一次（测试当前设置）"
+                      setOnClickListener { sendCmd(IrOffService.ACTION_SEND_ONCE) }
+                  }
+                  val btnBattery = Button(this).apply {
+                      text = "去设置允许后台高耗电（防杀后台）"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                      }
+                  }
+                  val btnReset = Button(this).apply {
+                      text = "清除锁定号码（重新全轮发）"
+                      setOnClickListener {
+                          getSharedPreferences("ac_prefs", MODE_PRIVATE).edit().remove("locked_code").apply()
+                          sendCmd(null)
+                      }
+                  }
+
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(28, 28, 28, 28)
+                      addView(tvStatus)
+                      addView(btnSweep)
+                      addView(btnLock)
+                      addView(btnOnce)
+                      addView(btnBattery)
+                      addView(btnReset)
+                  })
+
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      permReq.launch(Manifest.permission.POST_NOTIFICATIONS)
+                  } else {
+                      sendCmd(null)
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val f = IntentFilter(IrOffService.ACTION_STATUS)
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                      registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
+                  } else {
+                      registerReceiver(receiver, f)
+                  }
+                  refreshUi()
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  try { unregisterReceiver(receiver) } catch (_: Exception) {}
+              }
+
+              private fun sendCmd(action: String?) {
+                  val i = Intent(this, IrOffService::class.java).apply { if (action != null) this.action = action }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i) else startService(i)
+                  refreshUi()
+              }
+
+              private fun refreshUi() {
+                  val locked = getSharedPreferences("ac_prefs", MODE_PRIVATE).getInt("locked_code", 0)
+                  val lockText = if (locked in 1..10) "已锁定第 $locked 号关机码" else "未锁定（轮发全10种）"
+                  tvStatus.text = "当前版本：v4（硬件自检+10协议版）\n红外自检：${IrOffService.hardwareDiag}\n锁定状态：$lockText\n当前进度：${IrOffService.statusHint}\n累计发射：${IrOffService.sentCount} 次（最近：${IrOffService.lastSentTime}）"
+              }
           }
           EOF
       - uses: actions/setup-java@v4
